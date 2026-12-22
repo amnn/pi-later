@@ -18,6 +18,11 @@ const Operation = Type.Union([
     op: Type.Literal("del"),
     id: Type.String(),
   }),
+  Type.Object({
+    op: Type.Literal("swap"),
+    id: Type.String(),
+    other: Type.String(),
+  }),
 ]);
 
 export type Operation = Static<typeof Operation>;
@@ -35,6 +40,12 @@ export function apply(queue: Queue, action: Operation) {
 
     case "del":
       if (index !== -1) queue.splice(index, 1);
+      break;
+
+    case "swap":
+      const other = queue.findIndex((topic) => topic.id === action.other);
+      if (index === -1 || other === -1) return;
+      [queue[index], queue[other]] = [queue[other]!, queue[index]!];
       break;
   }
 }

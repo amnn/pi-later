@@ -15,7 +15,7 @@ import {
   type Queue,
   type Topic,
 } from "./queue.ts";
-import { preview, staging } from "./ui.ts";
+import { editTopic, pick, preview, staging } from "./ui.ts";
 
 /**
  * Pi can restore several queued prompts into one editor buffer. Match whole
@@ -188,7 +188,7 @@ export function register(pi: ExtensionAPI) {
     if (!topic) return;
 
     if (!ctx.hasUI) {
-      ctx.ui.notify("Later requires an interactive editor", "warning");
+      ctx.ui.notify("later requires an interactive editor", "warning");
       return;
     }
 
@@ -209,14 +209,51 @@ export function register(pi: ExtensionAPI) {
     if (text !== event.text) record({ op: "put", id, text: event.text });
   });
 
+  /** Reopen the picker at the same row after saving or cancelling an edit. */
+  async function browse(ctx: ExtensionContext) {
+    const topics = available(ctx);
+
+    if (!topics.length) {
+      ctx.ui.notify("nothing waiting for later", "info");
+      return;
+    }
+
+    if (!ctx.hasUI) {
+      ctx.ui.notify("later requires an interactive editor", "warning");
+      return;
+    }
+
+    let cursor = 0;
+    while (topics.length) {
+      const choice = await pick(ctx, topics, cursor, record);
+      if (!choice) return;
+
+      cursor = choice.cursor;
+      const topic = topics[cursor]!;
+      switch (choice.action) {
+        case "stage":
+          return stage(ctx, topic);
+
+        case "edit": {
+          const edit = await editTopic(ctx, topic);
+          const text = edit?.trim();
+
+          if (text && text !== topic.text) {
+            record({ op: "put", id: topic.id, text });
+            topics[cursor] = { id: topic.id, text };
+          }
+
+          break;
+        }
+      }
+    }
+  }
+
   pi.registerCommand("later", {
-    description: "Save a prompt for later",
+    description: "Save a prompt for later, or browse saved prompts",
     handler: async (args, ctx) => {
       const text = args.trim();
-      if (!text) {
-        ctx.ui.notify("Use /later <prompt> to save a topic", "info");
-        return;
-      }
+      if (!text) return browse(ctx);
 
       record({ op: "put", id: randomUUID(), text });
       if (!ctx.isIdle()) ctx.ui.notify("saved for later", "info");
@@ -228,7 +265,7 @@ export function register(pi: ExtensionAPI) {
     handler: async (_, ctx) => {
       const [topic] = available(ctx);
       if (!topic) {
-        ctx.ui.notify("Nothing waiting for later", "info");
+        ctx.ui.notify("nothing waiting for later", "info");
         return;
       }
 

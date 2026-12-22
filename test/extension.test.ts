@@ -16,8 +16,18 @@ import { preview } from "../src/ui.ts";
 type Event = (event: unknown, ctx: unknown) => void;
 type Command = (args: string, ctx: unknown) => Promise<void>;
 type Listener = (data: string) => unknown;
-type Component = { render(width: number): string[] };
-type Factory = (tui: unknown, theme: unknown) => Component;
+
+type Component = {
+  render(width: number): string[];
+  handleInput(key: string): void;
+};
+
+type Factory = (
+  tui: unknown,
+  theme: unknown,
+  keys?: unknown,
+  done?: (value: unknown) => void,
+) => Component;
 
 const theme = { fg: (_: string, text: string) => text } as Theme;
 
@@ -31,19 +41,22 @@ const theme = { fg: (_: string, text: string) => text } as Theme;
  * submit as many messages as needed, deliver only the ones that reach the
  * conversation, then emit agent_settled.
  */
-function setup() {
+function setup({ hasUI = true } = {}) {
   let idle = true;
   const branch: SessionEntry[] = [];
   const notifications: string[] = [];
   let editor = "";
   let terminal: Listener = () => undefined;
+  // Script input for custom dialogs separately from key(), which targets
+  // the main editor's terminal listener.
+  const keys: string[] = [];
   let widget: Component;
 
   const events = new Map<string, Event>();
   const commands = new Map<string, Command>();
 
   const ctx = {
-    hasUI: true,
+    hasUI,
     isIdle: () => idle,
     sessionManager: { getBranch: () => branch },
     // We don't simulate Pi's native queues. Tests control delivery directly
@@ -62,6 +75,23 @@ function setup() {
       // Render the same component throughout the session.
       setWidget(_: string, create: Factory) {
         widget = create({ requestRender() {} }, theme);
+      },
+      // Drive the real picker or edit component synchronously. Render before
+      // each key at a fixed terminal size instead of running Pi's event loop.
+      // Stop at done(), even when it returns undefined (Esc), so subsequent
+      // keys go to the next dialog, e.g. picker → editor → picker.
+      custom(create: Factory) {
+        let value: unknown;
+        let finished = false;
+        const picker = create({ terminal: { rows: 24 } }, theme, {}, (v) => {
+          finished = true;
+          value = v;
+        });
+        while (keys.length && !finished) {
+          picker.render(80);
+          picker.handleInput(keys.shift()!);
+        }
+        return value;
       },
     },
   };
@@ -145,6 +175,12 @@ function setup() {
     send,
     deliver,
     submit,
+    /**
+     * Push raw input here to script subsequent dialogs. Each dialog leaves
+     * unused keys for the next one. Use `key()` to invoke Later's terminal
+     * listener directly instead.
+     */
+    keys,
     type: ctx.ui.setEditorText,
     widget: () => widget.render(80).join("\n") || undefined,
     editor: () => editor,
@@ -165,6 +201,27 @@ test("/later confirms saves with a notification only while busy", async () => {
   assert.deepEqual(h.notifications, ["saved for later"]);
 });
 
+test("/next and /later report an empty queue", async () => {
+  for (const command of ["next", "later"]) {
+    const h = setup();
+
+    await h.run(command);
+    assert.deepEqual(h.notifications, ["nothing waiting for later"]);
+    assert.equal(h.editor(), "");
+  }
+});
+
+test("/next and /later require an interactive editor to recall prompts", async () => {
+  for (const command of ["next", "later"]) {
+    const h = setup({ hasUI: false });
+    await h.run("later", "first");
+
+    await h.run(command);
+    assert.deepEqual(h.notifications, ["later requires an interactive editor"]);
+    assert.equal(h.editor(), "");
+  }
+});
+
 /**
  * The first Esc belongs to an open dialog. Once it closes, Later should
  * handle Esc itself, clear the unchanged draft and leave both topics saved.
@@ -172,11 +229,8 @@ test("/later confirms saves with a notification only while busy", async () => {
 test("Esc cancels an unchanged /next draft only when no dialog is open", async () => {
   const h = setup();
 
-  await h.run("next");
-  assert.equal(h.editor(), "");
-
   await h.run("later", "first");
-  assert.equal(h.widget(), " later: first\n /next run");
+  assert.equal(h.widget(), " later: first\n /next run · /later browse");
 
   await h.run("later", "second");
   assert.match(h.widget()!, /\+1 more/);
@@ -347,15 +401,19 @@ test("only the submitted copy of a duplicate prompt is removed", async () => {
   await h.run("later", "same");
   await h.run("later", "same");
   const [first, second] = h.state.queue;
-  await h.run("next");
+
+  // Down, Enter: select the second copy rather than the one /next loads.
+  h.keys.push("\x1b[B", "\r");
+  await h.run("later");
 
   // Successfully send from an extension, rather than interactive user input.
   h.emit("input", { source: "extension", text: "same" });
   h.deliver("same");
   assert.deepEqual(h.state.queue, [first, second]);
+  assert.equal(h.editor(), "same");
 
   h.send();
-  assert.deepEqual(h.state.queue, [second]);
+  assert.deepEqual(h.state.queue, [first]);
 
   h.branch.pop(); // Undo the deletion.
   h.emit("session_tree");
@@ -380,6 +438,37 @@ test("replay skips malformed operations and continues with valid entries", () =>
     { id: "a", text: "first" },
     { id: "c", text: "last" },
   ]);
+});
+
+/**
+ * Move A below B, edit it, and reload the branch. Move the revised topic
+ * back to the top and delete it. Enter should now load B without reopening
+ * the picker. Rewinding to the three original saves puts A first again.
+ */
+test("picker changes persist on the active branch and undo on rewind", async () => {
+  const h = setup();
+  for (const name of ["A", "B", "C"]) await h.run("later", name);
+
+  // Shift+Down, edit, Ctrl+A to insert a prefix, save, then load.
+  h.keys.push("\x1b[1;2B", "e", "\x01", ..."Revised ", "\r", "\r");
+  await h.run("later");
+  assert.equal(h.editor(), "Revised A");
+  assert.deepEqual(
+    h.state.queue.map((t) => t.text),
+    ["B", "Revised A", "C"],
+  );
+
+  h.key("\x1b");
+  h.emit("session_tree");
+  // Down, Shift+Up, Backspace, Enter.
+  h.keys.push("\x1b[B", "\x1b[1;2A", "\x7f", "\r");
+  await h.run("later");
+  assert.equal(h.editor(), "B");
+
+  h.key("\x1b");
+  h.branch.splice(3);
+  h.emit("session_tree");
+  assert.match(h.widget()!, /later: A/);
 });
 
 /**
@@ -409,6 +498,23 @@ test("Esc preserves an edited draft and cancels its link to Later", async () => 
   assert.deepEqual(
     h.state.queue.map((topic) => topic.text),
     ["A"],
+  );
+});
+
+/**
+ * Move B up and A down, then select C. Esc should discard the edit to C,
+ * not the earlier moves, and leave C selected for Enter.
+ */
+test("j/k select topics, J/K reorder them and Esc cancels only the edit", async () => {
+  const h = setup();
+  for (const name of ["A", "B", "C"]) await h.run("later", name);
+
+  h.keys.push("j", "K", "j", "J", "k", "e", "x", "\x1b", "\r");
+  await h.run("later");
+  assert.equal(h.editor(), "C");
+  assert.deepEqual(
+    h.state.queue.map((t) => t.text),
+    ["B", "C", "A"],
   );
 });
 

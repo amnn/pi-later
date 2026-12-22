@@ -65,6 +65,18 @@ together, Later recognizes pending prompts that occupy one or more complete
 lines. Longer matches take precedence. Each occurrence clears at most one
 topic, so sending a prompt once won't clear two identical entries.
 
+Use `/later` to choose a different prompt. To change the saved copy without
+submitting it, use E in the picker.
+
+| Key                        | Action                                         |
+| -------------------------- | ---------------------------------------------- |
+| ↑ / ↓ or k / j             | Select                                         |
+| Shift+↑ / Shift+↓ or K / J | Move the selected topic                        |
+| E                          | Edit the saved prompt, then return to the list |
+| Enter                      | Load the selection into the editor             |
+| Backspace                  | Discard the selection without confirmation     |
+| Esc                        | Close the list                                 |
+
 ## Alternatives
 
 - [@derogab/pi-later](https://github.com/derogab/agent-kit/tree/master/plugins/later)
@@ -73,6 +85,7 @@ topic, so sending a prompt once won't clear two identical entries.
     and confirming the send (no `/next` command to send the next queued
     message).
   - The message is immediately sent without an opportunity to edit it.
+  - The picker lets you send or remove messages, but not edit or reorder them.
   - When Pi is idle, it doesn't show the next queued message or how many more
     are waiting.
   - The message is altered to include a hidden UUID to help detect it being
