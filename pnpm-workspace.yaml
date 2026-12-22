@@ -1,0 +1,10 @@
+# Keep pnpm's lockfile enabled independently of npm's package-lock setting.
+lockfile: true
+
+allowBuilds:
+  "@google/genai": false
+  esbuild: true
+  protobufjs: false
+overrides:
+  minimatch@11.0.9: "11.0.19"
+  semver@7.8.5: "7.8.6"
