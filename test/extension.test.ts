@@ -3,8 +3,363 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import later from "../index.ts";
+import type {
+  ExtensionAPI,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import { register } from "../index.ts";
+import { ENTRY, replay, type Operation } from "../src/queue.ts";
 
-test("the Pi entry point exports an extension factory", () => {
-  assert.equal(typeof later, "function");
+type Event = (event: unknown, ctx: unknown) => void;
+type Command = (args: string, ctx: unknown) => Promise<void>;
+type Listener = (data: string) => unknown;
+
+/**
+ * Register the real extension against a fresh, in-memory Pi session.
+ * Tests drive the editor and agent separately: Pi can accept input without
+ * starting a turn, and queued messages can arrive out of submission order.
+ *
+ * Use `h.send()` for an immediate send. To simulate a failed
+ * preflight, submit without delivering. For a busy run, emit agent_start,
+ * submit as many messages as needed, deliver only the ones that reach the
+ * conversation, then emit agent_settled.
+ */
+function setup() {
+  let idle = true;
+  const branch: SessionEntry[] = [];
+  let editor = "";
+  let terminal: Listener = () => undefined;
+
+  const events = new Map<string, Event>();
+  const commands = new Map<string, Command>();
+
+  const ctx = {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getBranch: () => branch },
+    // We don't simulate Pi's native queues. Tests control delivery directly
+    // and assume no native backlog when the session is idle.
+    hasPendingMessages: () => false,
+    ui: {
+      notify() {},
+      getEditorText: () => editor,
+      setEditorText: (text: string) => (editor = text),
+      // key() invokes only Later's listener, before any native key handling.
+      // It won't type into the editor; use type() to replace the whole draft.
+      onTerminalInput(listener: Listener) {
+        terminal = listener;
+        return () => {};
+      },
+    },
+  };
+
+  const state = register({
+    on(name: string, handler: Event) {
+      events.set(name, handler);
+    },
+
+    registerCommand(name: string, { handler }: { handler: Command }) {
+      commands.set(name, handler);
+    },
+
+    appendEntry(customType: string, data: Operation) {
+      branch.push({ type: "custom", customType, data } as SessionEntry);
+    },
+  } as unknown as ExtensionAPI);
+
+  /**
+   * Simulate one Pi event, not a full turn. Call `emit("agent_start")` to
+   * make Pi busy and `emit("agent_settled")` to make it idle again. Neither
+   * delivers messages. Use `emit("session_tree")` after changing the branch
+   * to make Later rebuild its queue.
+   */
+  const emit = (event: string, data: unknown = {}) => {
+    if (event === "agent_start") idle = false;
+    if (event === "agent_settled") idle = true;
+    events.get(event)?.(data, ctx);
+  };
+
+  /**
+   * Invoke a slash command and wait for its handler. Pass the name without
+   * the slash and the arguments separately: `await h.run("later", "Review")`.
+   * Like Pi, this bypasses the input hook. Running "next" loads the editor
+   * but does not submit its contents.
+   */
+  const run = (command: string, args = "") => commands.get(command)!(args, ctx);
+
+  /**
+   * Simulate Pi starting to process a user message. Pass the text that
+   * actually reached the conversation, not necessarily the last submission.
+   * This fires `message_start` without touching the editor or firing `input`.
+   *
+   * A matching message removes pending topics through the extension's
+   * own session entries.
+   */
+  function deliver(text: string) {
+    emit("message_start", {
+      message: { role: "user", content: [{ type: "text", text }] },
+    });
+  }
+
+  /**
+   * Simulate the user pressing Enter. Clear the editor and fire `input`
+   * with the current draft, or pass text to simulate a last-minute edit.
+   * A staged topic becomes pending, but no user message is recorded yet.
+   *
+   * Call `h.deliver(text)` when Pi processes the message, or omit that
+   * call to simulate a failed send.
+   */
+  function submit(text = editor) {
+    editor = "";
+    emit("input", { text, source: "interactive" });
+  }
+
+  /** Submit and immediately deliver the same text, before any other events. */
+  function send(text = editor) {
+    submit(text);
+    deliver(text);
+  }
+
+  // Start only after registration so the terminal listener is installed
+  // through the same lifecycle hook as in an interactive session.
+  emit("session_start");
+  return {
+    branch,
+    state,
+    emit,
+    run,
+    send,
+    deliver,
+    submit,
+    type: ctx.ui.setEditorText,
+    editor: () => editor,
+    key: (data: string) => terminal(data),
+  };
+}
+
+/**
+ * The first Esc belongs to an open dialog. Once it closes, Later should
+ * handle Esc itself, clear the unchanged draft and leave both topics saved.
+ */
+test("Esc cancels an unchanged /next draft only when no dialog is open", async () => {
+  const h = setup();
+
+  await h.run("next");
+  assert.equal(h.editor(), "");
+
+  await h.run("later", "first");
+  await h.run("later", "second");
+  await h.run("next");
+  assert.equal(h.editor(), "first");
+
+  h.emit("ui_prompt_start");
+  assert.equal(h.key("\x1b"), undefined);
+  assert.equal(h.editor(), "first");
+  h.emit("ui_prompt_end");
+
+  assert.deepEqual(h.key("\x1b"), { consume: true });
+  assert.equal(h.editor(), "");
+
+  h.send("unrelated");
+  // Sending an unrelated message after Esc should leave both topics alone.
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["first", "second"],
+  );
+});
+
+/**
+ * If the first submission fails, /next should offer the edited draft again
+ * rather than skip to the second topic.
+ */
+test("/next retries an edited prompt immediately after a failed submission", async () => {
+  const h = setup();
+  await h.run("later", "first");
+  await h.run("later", "second");
+
+  await h.run("next");
+  h.submit("edited");
+  await h.run("next");
+  assert.equal(h.editor(), "edited");
+
+  h.send();
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["second"],
+  );
+});
+
+test("typing the same text after a failed submission leaves the topic saved", async () => {
+  const h = setup();
+  await h.run("later", "same");
+  await h.run("next");
+  h.submit();
+
+  // The first submission failed before reaching the agent.
+  // Manually sending identical text should not consume the saved topic.
+  h.send("same");
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["same"],
+  );
+});
+
+/**
+ * Only the second edited prompt reaches the conversation. Once Pi is idle,
+ * /next should offer the first prompt again, with its edits intact.
+ */
+test("/next skips pending topics until delivery or settlement", async () => {
+  const h = setup();
+  await h.run("later", "first");
+  await h.run("later", "second");
+
+  h.emit("agent_start");
+  await h.run("next");
+  assert.equal(h.editor(), "first");
+
+  h.submit("updated");
+  await h.run("next");
+  assert.equal(h.editor(), "second");
+
+  h.submit("revised");
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["updated", "revised"],
+  );
+  assert.deepEqual(replay(h.branch), h.state.queue);
+
+  h.deliver("revised");
+  h.emit("agent_settled");
+
+  h.emit("session_tree");
+  await h.run("next");
+  assert.equal(h.editor(), "updated");
+
+  h.send();
+  assert.deepEqual(h.state.queue, []);
+});
+
+/**
+ * After clearing the draft, the first "r" of "replacement" should pass
+ * through to the empty editor without cancelling the staged topic.
+ */
+test("clearing and replacing the draft keeps the topic staged", async () => {
+  const h = setup();
+  await h.run("later", "original");
+  await h.run("next");
+
+  h.type("");
+
+  // Give the terminal handler an opportunity to work on the first character of
+  // the replacement string.
+  assert.equal(h.key("r"), undefined);
+
+  h.type("replacement");
+  h.send();
+  assert.deepEqual(replay(h.branch), []);
+});
+
+test("identical pending topics are acknowledged in submission order", async () => {
+  const h = setup();
+  await h.run("later", "same");
+  await h.run("later", "same");
+  const [, second] = h.state.queue;
+
+  h.emit("agent_start");
+  await h.run("next");
+  h.submit();
+  await h.run("next");
+  h.submit();
+
+  h.deliver("same");
+  assert.deepEqual(h.state.queue, [second]);
+
+  h.deliver("same");
+  assert.deepEqual(h.state.queue, []);
+});
+
+/**
+ * Pi can restore several queued prompts into one editor buffer. Here the
+ * two-line prompt wins over "A", two copies of "C" match only two of three, and
+ * neither word in "Review tests" occupies a complete line on its own.
+ */
+test("a combined message acknowledges the longest non-overlapping whole lines", async () => {
+  const h = setup();
+  h.emit("agent_start");
+  for (const text of ["A", "A\nB", "C", "C", "C", "tests", "Review"]) {
+    await h.run("later", text);
+    await h.run("next");
+    h.submit();
+  }
+
+  h.send("A\nB\n\nC\nC\nReview tests");
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["A", "C", "tests", "Review"],
+  );
+});
+
+/**
+ * An extension sends identical text while the draft is still in the editor.
+ * Only submitting the draft should remove its topic. Rewinding past that
+ * deletion should restore both copies in their original order.
+ */
+test("only the submitted copy of a duplicate prompt is removed", async () => {
+  const h = setup();
+  await h.run("later", "same");
+  await h.run("later", "same");
+  const [first, second] = h.state.queue;
+  await h.run("next");
+
+  // Successfully send from an extension, rather than interactive user input.
+  h.emit("input", { source: "extension", text: "same" });
+  h.deliver("same");
+  assert.deepEqual(h.state.queue, [first, second]);
+
+  h.send();
+  assert.deepEqual(h.state.queue, [second]);
+
+  h.branch.pop(); // Undo the deletion.
+  h.emit("session_tree");
+  assert.deepEqual(h.state.queue, [first, second]);
+});
+
+test("replay skips malformed operations and continues with valid entries", () => {
+  const branch = [
+    { op: "put", id: "a", text: "first" },
+    null,
+    { op: "put", id: "a", text: 42 },
+    { op: "put", id: "b" },
+    { op: "del", id: 1 },
+    { op: "unknown", id: "a" },
+    { op: "put", id: "c", text: "last" },
+  ].map(
+    (data) => ({ type: "custom", customType: ENTRY, data }) as SessionEntry,
+  );
+
+  assert.deepEqual(replay(branch), [
+    { id: "a", text: "first" },
+    { id: "c", text: "last" },
+  ]);
+});
+
+/**
+ * Even a trailing space counts as an edit. Esc should keep the edited text
+ * in the editor, and sending it should leave the original topic saved.
+ */
+test("Esc preserves an edited draft and cancels its link to Later", async () => {
+  const h = setup();
+  await h.run("later", "A");
+
+  await h.run("next");
+  h.type("A ");
+
+  h.key("\x1b");
+  assert.equal(h.editor(), "A ");
+
+  h.send();
+  assert.deepEqual(
+    h.state.queue.map((topic) => topic.text),
+    ["A"],
+  );
 });
