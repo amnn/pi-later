@@ -33,6 +33,17 @@ so they persist between runs.
 /later Review the migration plan
 ```
 
+When Pi settles and the editor is empty, a widget previews the next prompt:
+
+```text
+ later: Check startup time on a cold cache
+ /next run · /later browse · +1 more
+```
+
+The preview truncates long prompts to 100 columns with an ellipsis. Loading a
+prompt puts the full text in the editor and changes the widget to **later:
+sending · esc cancel**.
+
 `/next` loads the first queued prompt into the editor. You can revise the draft
 before sending it, or hit `esc` to cancel.
 
@@ -62,6 +73,8 @@ topic, so sending a prompt once won't clear two identical entries.
     and confirming the send (no `/next` command to send the next queued
     message).
   - The message is immediately sent without an opportunity to edit it.
+  - When Pi is idle, it doesn't show the next queued message or how many more
+    are waiting.
   - The message is altered to include a hidden UUID to help detect it being
     sent and removing it from the queue.
 

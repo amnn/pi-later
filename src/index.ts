@@ -15,6 +15,7 @@ import {
   type Queue,
   type Topic,
 } from "./queue.ts";
+import { preview, staging } from "./ui.ts";
 
 /**
  * Pi can restore several queued prompts into one editor buffer. Match whole
@@ -87,7 +88,6 @@ export function register(pi: ExtensionAPI) {
   // Callback to disable the extension's current terminal input handler.
   let unsubscribe: (() => void) | undefined;
 
-  // The queue without in-flight messages.
   // A rejected input can leave a reservation without starting a run.
   // While idle, offer every topic without changing the pending set.
   const available = (ctx: ExtensionContext) =>
@@ -125,13 +125,30 @@ export function register(pi: ExtensionAPI) {
       return;
     }
 
-    unsubscribe = ctx.ui.onTerminalInput((data) => {
-      if (!staged || dialog || !matchesKey(data, Key.escape)) return;
+    ctx.ui.setWidget("pi-later", (tui, theme) => {
+      unsubscribe = ctx.ui.onTerminalInput((data) => {
+        if (!staged || dialog || !matchesKey(data, Key.escape)) return;
 
-      if (ctx.ui.getEditorText() === staged.text) ctx.ui.setEditorText("");
-      staged = undefined;
+        if (ctx.ui.getEditorText() === staged.text) ctx.ui.setEditorText("");
+        staged = undefined;
 
-      return { consume: true };
+        // Consuming Esc bypasses Pi's usual redraw after a keystroke.
+        tui.requestRender();
+
+        return { consume: true };
+      });
+
+      return {
+        invalidate() {},
+        render(width) {
+          if (staged) return staging(theme, width);
+
+          const topic = queue[0];
+          if (!topic || !ctx.isIdle()) return [];
+          if (dialog || ctx.ui.getEditorText()) return ["", ""];
+          return preview(theme, width, topic, queue.length - 1);
+        },
+      };
     });
   });
 
@@ -146,11 +163,11 @@ export function register(pi: ExtensionAPI) {
 
   // agent_end can be followed by another run for queued messages. Only
   // settlement tells us to release all remaining reservations.
-  pi.on("agent_settled", (_, _ctx) => {
+  pi.on("agent_settled", () => {
     pending.clear();
   });
 
-  pi.on("message_start", ({ message }, _ctx) => {
+  pi.on("message_start", ({ message }) => {
     if (message.role !== "user" || !pending.size) return;
 
     const text =
@@ -202,7 +219,7 @@ export function register(pi: ExtensionAPI) {
       }
 
       record({ op: "put", id: randomUUID(), text });
-      ctx.ui.notify("Saved for later", "info");
+      if (!ctx.isIdle()) ctx.ui.notify("saved for later", "info");
     },
   });
 

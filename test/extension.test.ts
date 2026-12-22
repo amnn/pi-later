@@ -6,13 +6,20 @@ import test from "node:test";
 import type {
   ExtensionAPI,
   SessionEntry,
+  Theme,
 } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { register } from "../index.ts";
 import { ENTRY, replay, type Operation } from "../src/queue.ts";
+import { preview } from "../src/ui.ts";
 
 type Event = (event: unknown, ctx: unknown) => void;
 type Command = (args: string, ctx: unknown) => Promise<void>;
 type Listener = (data: string) => unknown;
+type Component = { render(width: number): string[] };
+type Factory = (tui: unknown, theme: unknown) => Component;
+
+const theme = { fg: (_: string, text: string) => text } as Theme;
 
 /**
  * Register the real extension against a fresh, in-memory Pi session.
@@ -27,8 +34,10 @@ type Listener = (data: string) => unknown;
 function setup() {
   let idle = true;
   const branch: SessionEntry[] = [];
+  const notifications: string[] = [];
   let editor = "";
   let terminal: Listener = () => undefined;
+  let widget: Component;
 
   const events = new Map<string, Event>();
   const commands = new Map<string, Command>();
@@ -41,7 +50,7 @@ function setup() {
     // and assume no native backlog when the session is idle.
     hasPendingMessages: () => false,
     ui: {
-      notify() {},
+      notify: (msg: string) => notifications.push(msg),
       getEditorText: () => editor,
       setEditorText: (text: string) => (editor = text),
       // key() invokes only Later's listener, before any native key handling.
@@ -49,6 +58,10 @@ function setup() {
       onTerminalInput(listener: Listener) {
         terminal = listener;
         return () => {};
+      },
+      // Render the same component throughout the session.
+      setWidget(_: string, create: Factory) {
+        widget = create({ requestRender() {} }, theme);
       },
     },
   };
@@ -125,6 +138,7 @@ function setup() {
   emit("session_start");
   return {
     branch,
+    notifications,
     state,
     emit,
     run,
@@ -132,10 +146,24 @@ function setup() {
     deliver,
     submit,
     type: ctx.ui.setEditorText,
+    widget: () => widget.render(80).join("\n") || undefined,
     editor: () => editor,
     key: (data: string) => terminal(data),
   };
 }
+
+test("/later confirms saves with a notification only while busy", async () => {
+  const h = setup();
+
+  await h.run("later", "first");
+  assert.match(h.widget()!, /later: first/);
+  assert.deepEqual(h.notifications, []);
+
+  h.emit("agent_start");
+  await h.run("later", "second");
+  assert.equal(h.widget(), undefined);
+  assert.deepEqual(h.notifications, ["saved for later"]);
+});
 
 /**
  * The first Esc belongs to an open dialog. Once it closes, Later should
@@ -148,9 +176,14 @@ test("Esc cancels an unchanged /next draft only when no dialog is open", async (
   assert.equal(h.editor(), "");
 
   await h.run("later", "first");
+  assert.equal(h.widget(), " later: first\n /next run");
+
   await h.run("later", "second");
+  assert.match(h.widget()!, /\+1 more/);
+
   await h.run("next");
   assert.equal(h.editor(), "first");
+  assert.equal(h.widget(), " later: sending · esc cancel");
 
   h.emit("ui_prompt_start");
   assert.equal(h.key("\x1b"), undefined);
@@ -166,6 +199,7 @@ test("Esc cancels an unchanged /next draft only when no dialog is open", async (
     h.state.queue.map((topic) => topic.text),
     ["first", "second"],
   );
+  assert.match(h.widget()!, /first/);
 });
 
 /**
@@ -214,6 +248,8 @@ test("/next skips pending topics until delivery or settlement", async () => {
   await h.run("later", "second");
 
   h.emit("agent_start");
+  assert.equal(h.widget(), undefined);
+
   await h.run("next");
   assert.equal(h.editor(), "first");
 
@@ -230,6 +266,7 @@ test("/next skips pending topics until delivery or settlement", async () => {
 
   h.deliver("revised");
   h.emit("agent_settled");
+  assert.match(h.widget()!, /updated/);
 
   h.emit("session_tree");
   await h.run("next");
@@ -237,6 +274,7 @@ test("/next skips pending topics until delivery or settlement", async () => {
 
   h.send();
   assert.deepEqual(h.state.queue, []);
+  assert.equal(h.widget(), undefined);
 });
 
 /**
@@ -322,6 +360,7 @@ test("only the submitted copy of a duplicate prompt is removed", async () => {
   h.branch.pop(); // Undo the deletion.
   h.emit("session_tree");
   assert.deepEqual(h.state.queue, [first, second]);
+  assert.match(h.widget()!, /same.*\+1 more/s);
 });
 
 test("replay skips malformed operations and continues with valid entries", () => {
@@ -351,15 +390,48 @@ test("Esc preserves an edited draft and cancels its link to Later", async () => 
   const h = setup();
   await h.run("later", "A");
 
+  // Two blank rows hide the preview without moving the editor.
+  h.type("draft");
+  assert.equal(h.widget(), "\n");
+
+  h.type("");
+  assert.match(h.widget()!, /later: A/);
+
   await h.run("next");
   h.type("A ");
+  assert.equal(h.widget(), " later: sending · esc cancel");
 
   h.key("\x1b");
   assert.equal(h.editor(), "A ");
+  assert.equal(h.widget(), "\n");
 
   h.send();
   assert.deepEqual(
     h.state.queue.map((topic) => topic.text),
     ["A"],
   );
+});
+
+test("wide previews cap the topic at 100 columns without shortening the draft", async () => {
+  const text = "a".repeat(150);
+
+  const [line] = preview(theme, 200, { id: "a", text }, 0);
+  // The leading space and "later: " take eight columns outside the cap.
+  assert.equal(visibleWidth(line!), 108);
+  assert.ok(line!.includes("…"));
+
+  const h = setup();
+  await h.run("later", text);
+  await h.run("next");
+  assert.equal(h.editor(), text);
+});
+
+test("the preview flattens line breaks and fits wide characters in narrow terminals", () => {
+  const topic = { id: "a", text: "Hello\n世界".repeat(20) };
+
+  for (let width = 1; width <= 50; width++)
+    for (const line of preview(theme, width, topic, 1))
+      assert.ok(visibleWidth(line) <= width);
+
+  assert.match(preview(theme, 34, topic, 1)[0]!, /Hello 世界/);
 });
