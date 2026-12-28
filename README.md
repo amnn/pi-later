@@ -1,7 +1,6 @@
 # pi-later
 
-A branch-local list of prompts to run when you're ready. Saving a prompt never
-starts a turn.
+Save topics to bring up later.
 
 ## Installation
 
@@ -40,21 +39,12 @@ When Pi settles and the editor is empty, a widget previews the next prompt:
  /next run · /later browse · +1 more
 ```
 
-The preview truncates long prompts to 100 columns with an ellipsis. Loading a
-prompt puts the full text in the editor and changes the widget to **later:
-sending · esc cancel**.
-
 `/next` loads the first queued prompt into the editor. You can revise the draft
 before sending it, or hit `esc` to cancel.
 
 Edits to the draft are written back to the queue upon submission, so that they
 are preserved even if the message is cancelled while it is in flight (aborted
 or modified while in the steering or follow-up queues).
-
-Edits are also preserved in the editor after cancelation, in case you wish to
-send the edited message without disturbing the later queue. Cancelling without
-editing will otherwise clear the editor. In either case, the draft will be put
-back into the queue.
 
 A `/next` message may be sent as a follow-up or steer if Pi is busy when it is
 submitted. Repeated calls to `/next` will skip over messages that have been
@@ -65,8 +55,8 @@ together, Later recognizes pending prompts that occupy one or more complete
 lines. Longer matches take precedence. Each occurrence clears at most one
 topic, so sending a prompt once won't clear two identical entries.
 
-Use `/later` to choose a different prompt. To change the saved copy without
-submitting it, use E in the picker.
+Use `/later` to choose a different prompt from the queue. To change the saved
+copy without submitting it, use E in the picker.
 
 | Key                        | Action                                         |
 | -------------------------- | ---------------------------------------------- |
