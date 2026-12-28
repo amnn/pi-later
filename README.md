@@ -4,7 +4,13 @@ Save topics to bring up later.
 
 ## Installation
 
-Install the latest source directly from GitHub:
+Install the published package from npm (recommended):
+
+```bash
+pi install npm:pi-later
+```
+
+Alternatively, install the latest source directly from GitHub:
 
 ```bash
 pi install git:github.com/amnn/pi-later
